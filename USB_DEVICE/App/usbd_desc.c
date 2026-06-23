@@ -12,7 +12,7 @@
 #include "usbd_conf.h"
 #include "usbd_core.h"
 
-#define GRL
+// #define GRL
 /* Private defines -----------------------------------------------------------*/
 #ifdef GRL
 #define USBD_VID 0x227F

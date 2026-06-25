@@ -3,8 +3,14 @@ mx.scratch
 !.settings
 .agents/
 .codex/
-   # Python bytecode
+
+# Python bytecode
    __pycache__/
    *.pyc
    *.pyo
    *.pyd
+
+
+# Ignore large binary and data files
+tools/ours_ep1.bin
+tools/ours_ep1.csv

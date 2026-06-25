@@ -11,9 +11,14 @@
 
 /* Sniffer Configuration */
 #define EP_BUF_SIZE 64
-#define EP_PACKET_HEADER_SIZE 4
-#define EP_PAYLOAD_SIZE (EP_BUF_SIZE - EP_PACKET_HEADER_SIZE)
-#define RX_COUNT (16 * EP_PAYLOAD_SIZE) // 16 * 60 = 960 bytes
+#define EP_PACKET_HEADER_SIZE 8
+#define EP_EDGE_PAYLOAD_SIZE 56
+#define EP_TAIL_ANALOG_SIZE 10
+#define EP_ANALOG_PACKET_MARKER 0x20
+#define EP_PAYLOAD_SIZE EP_EDGE_PAYLOAD_SIZE
+#define RX_EDGE_CHUNKS_PER_HALF 8
+#define RX_COUNT (2 * RX_EDGE_CHUNKS_PER_HALF * EP_EDGE_PAYLOAD_SIZE)
+#define RX_HALF_COUNT (RX_COUNT / 2)
 #define RX_CLOCK_DIV 19                 // (20 - 1) for 2.4 MHz
 #define TIMER_CLOCK_FREQ 48000000U
 
@@ -40,6 +45,7 @@ void sniffer_set_free_usb_status(uint32_t status);
 /* Sniffer initialization and control */
 void sniffer_init(void);
 void sniffer_start_capture(void);
+void sniffer_task(void);
 void sniffer_process_buffers(void);
 
 /* Buffer management */

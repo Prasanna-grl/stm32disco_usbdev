@@ -3,3 +3,8 @@ mx.scratch
 !.settings
 .agents/
 .codex/
+   # Python bytecode
+   __pycache__/
+   *.pyc
+   *.pyo
+   *.pyd

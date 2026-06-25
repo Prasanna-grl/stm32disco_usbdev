@@ -21,10 +21,12 @@ static volatile uint32_t overflow_count = 0;
 
 /* ── Metadata arrays — written in ISR, read in main loop ── */
 static volatile uint16_t sample_tstamp[4];
+static volatile uint32_t sample_tstamp32[4];
 static volatile uint16_t sample_seq[4];
 /* Add to sniffer.c globals: */
 static volatile uint16_t snap_seq[4];    /* frozen copy of sample_seq    */
 static volatile uint16_t snap_tstamp[4]; /* frozen copy of sample_tstamp */
+static volatile uint32_t snap_tstamp32[4];
 
 /* Add to sniffer.c — per-group snapshot, written once in ISR, read 8× in main
  * loop */
@@ -40,11 +42,29 @@ static volatile dma_group_snapshot_t group_snap[4];
 /* ── USB double buffer ── */
 static uint8_t ep_buf[2][EP_BUF_SIZE];
 
+typedef struct {
+  uint8_t channel;
+  uint8_t half;
+  uint8_t tstamp_idx;
+  uint16_t sample_off;
+  uint32_t mask;
+} sniffer_dma_group_t;
+
+static const uint8_t analog_placeholder[EP_TAIL_ANALOG_SIZE] = {0};
+
 /* ── Cortex-M0 atomic helper (no LDREX/STREX on M0) ── */
 static inline void atomic_clear_bit_u32(volatile uint32_t *reg, uint8_t bit) {
   uint32_t primask = __get_PRIMASK();
   __disable_irq();
   *reg &= ~(1u << bit);
+  __set_PRIMASK(primask);
+}
+
+static inline void atomic_clear_mask_u32(volatile uint32_t *reg,
+                                         uint32_t mask) {
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  *reg &= ~mask;
   __set_PRIMASK(primask);
 }
 
@@ -54,6 +74,94 @@ static inline void atomic_clear_bit_u32(volatile uint32_t *reg, uint8_t bit) {
  * ───────────────────────────────────────────────────────────────────────── */
 static inline uint16_t get_timestamp(void) {
   return (uint16_t)(SysTick->LOAD - SysTick->VAL);
+}
+
+static inline uint32_t get_timestamp32(void) {
+  return ((uint32_t)HAL_GetTick() << 16) | get_timestamp();
+}
+
+static inline void put_le32(uint8_t *dst, uint32_t value) {
+  dst[0] = (uint8_t)(value & 0xFF);
+  dst[1] = (uint8_t)((value >> 8) & 0xFF);
+  dst[2] = (uint8_t)((value >> 16) & 0xFF);
+  dst[3] = (uint8_t)((value >> 24) & 0xFF);
+}
+
+static sniffer_dma_group_t sniffer_get_group(uint8_t group_idx) {
+  sniffer_dma_group_t group;
+
+  group.channel = group_idx >> 1;
+  group.half = group_idx & 1;
+  group.tstamp_idx = (group.channel * 2) + group.half;
+  group.sample_off = group.half ? RX_HALF_COUNT : 0;
+  group.mask = group.half ? ((uint32_t)0xFF00 << (group.channel * 16))
+                          : ((uint32_t)0x00FF << (group.channel * 16));
+
+  return group;
+}
+
+static void sniffer_build_edge_header(uint8_t *packet,
+                                      uint16_t seq_base,
+                                      uint32_t timestamp,
+                                      uint8_t chunk_idx) {
+  uint16_t seq_word = seq_base | (chunk_idx & 0x07);
+
+  packet[0] = (uint8_t)(seq_word & 0xFF);
+  packet[1] = (uint8_t)(seq_word >> 8);
+  put_le32(&packet[2], timestamp);
+  packet[6] = 0x13;
+  packet[7] = (uint8_t)(0x18 - chunk_idx);
+}
+
+static void sniffer_prepare_edge_packet(uint8_t usb_buf_idx,
+                                        const sniffer_dma_group_t *group,
+                                        uint16_t seq_base,
+                                        uint32_t timestamp,
+                                        uint8_t chunk_idx) {
+  uint16_t off = group->sample_off + (chunk_idx * EP_EDGE_PAYLOAD_SIZE);
+  uint8_t *packet = ep_buf[usb_buf_idx];
+
+  sniffer_build_edge_header(packet, seq_base, timestamp, chunk_idx);
+  memcpy(&packet[EP_PACKET_HEADER_SIZE], &samples[group->channel][off],
+         EP_EDGE_PAYLOAD_SIZE);
+}
+
+static void sniffer_prepare_analog_packet(uint8_t usb_buf_idx,
+                                          uint32_t timestamp) {
+  uint8_t *packet = ep_buf[usb_buf_idx];
+
+  packet[0] = 0x01;
+  packet[1] = EP_ANALOG_PACKET_MARKER;
+  put_le32(&packet[2], timestamp);
+  packet[6] = 0x00;
+  packet[7] = 0x00;
+
+  memcpy(&packet[8], analog_placeholder, EP_TAIL_ANALOG_SIZE);
+}
+
+static uint8_t sniffer_acquire_usb_buffer(uint8_t *usb_buf_idx) {
+  uint8_t u = *usb_buf_idx;
+
+  if (!(free_usb & (1u << u)))
+    u = !u;
+  if (!(free_usb & (1u << u)))
+    return 1;
+
+  *usb_buf_idx = u;
+  return 0;
+}
+
+static uint8_t sniffer_submit_usb_buffer(uint8_t usb_buf_idx,
+                                         uint8_t *next_usb_buf_idx) {
+  atomic_clear_bit_u32(&free_usb, usb_buf_idx);
+
+  if (USB_Miru_Send_Packet(usb_buf_idx) == 0) {
+    *next_usb_buf_idx = !usb_buf_idx;
+    return 0;
+  }
+
+  free_usb |= (1u << usb_buf_idx);
+  return 1;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -79,7 +187,8 @@ void sniffer_process_dma_buffer(uint8_t channel, uint8_t buffer_idx) {
   }
 
   uint16_t ts = get_timestamp();
-  uint16_t sq = ((seq++ << 3) & 0x0FF8) | ((uint16_t)channel << 12);
+  uint16_t sq =
+      0x0800 | ((seq++ << 4) & 0x07F0) | ((uint16_t)channel << 14);
 
   if (filled_dma & next) {
     overflow_count++;
@@ -116,7 +225,9 @@ void sniffer_process_dma_buffer(uint8_t channel, uint8_t buffer_idx) {
   }
 
   uint16_t ts = get_timestamp();
-  uint16_t sq = ((seq++ << 3) & 0x0FF8) | ((uint16_t)channel << 12);
+  uint32_t ts32 = get_timestamp32();
+  uint16_t sq =
+      0x0800 | ((seq++ << 4) & 0x07F0) | ((uint16_t)channel << 14);
 
   if (filled_dma & next) {
     overflow_count++;
@@ -132,9 +243,11 @@ void sniffer_process_dma_buffer(uint8_t channel, uint8_t buffer_idx) {
    * drains previous group before this fires again in normal operation */
   snap_seq[tstamp_idx] = sq;
   snap_tstamp[tstamp_idx] = ts;
+  snap_tstamp32[tstamp_idx] = ts32;
 
   sample_seq[tstamp_idx] = sq;
   sample_tstamp[tstamp_idx] = ts;
+  sample_tstamp32[tstamp_idx] = ts32;
 
   filled_dma |= mask;
 }
@@ -255,93 +368,63 @@ void sniffer_process_buffers(void) {
 }
 #endif
 void sniffer_process_buffers(void) {
-  static uint8_t d = 0;
-  static uint8_t u = 0;
-  uint8_t scanned;
-
-  while (filled_dma && free_usb) {
-
-    /* Find next filled DMA sub-buffer with safety guard */
-    scanned = 0;
-    while (!(filled_dma & (1u << d))) {
-      d = (d + 1) & 31;
-      if (++scanned >= 32)
-        return; /* filled_dma changed under us */
-    }
-
-    /* Find available USB buffer */
-    if (!(free_usb & (1u << u)))
-      u = !u;
-    if (!(free_usb & (1u << u)))
-      return; /* neither buffer free */
-
-    sniffer_prepare_usb_packet(u, d);
-    atomic_clear_bit_u32(&free_usb, u);
-
-    if (USB_Miru_Send_Packet(u) == 0) {
-      atomic_clear_bit_u32(&filled_dma, d);
-      u = !u;
-    } else {
-      /* USB busy — restore free_usb and back off */
-      free_usb |= (1u << u);
-      break;
-    }
-  }
+  sniffer_task();
 }
 
 void sniffer_task(void) {
   static uint8_t u = 0;
-  static uint8_t d = 0;
-  static uint16_t off = 0; /* ← tracks position inside samples[d>>4] */
+  static uint8_t active_group = 0xFF;
+  static uint8_t packet_idx = 0;
+  static uint16_t active_seq_base = 0;
+  static uint32_t active_tstamp32 = 0;
   uint8_t scanned;
+  sniffer_dma_group_t group;
 
   while (filled_dma && free_usb) {
+    if (active_group == 0xFF) {
+      scanned = 0;
+      active_group = 0;
 
-    /* ── Find next filled sub-buffer ──────────────────────────────── */
-    /* Advance off in lockstep with d — same as original sniffer_task  */
-    scanned = 0;
-    while (!(filled_dma & (1u << d))) {
-      d = (d + 1) & 31;
-      off += EP_PAYLOAD_SIZE;
-      if (off >= RX_COUNT)
-        off = 0; /* wraps at channel boundary */
-      if (++scanned >= 32)
-        return; /* safety guard              */
+      while (scanned < 4) {
+        group = sniffer_get_group(active_group);
+        if ((filled_dma & group.mask) == group.mask)
+          break;
+
+        active_group = (active_group + 1) & 3;
+        scanned++;
+      }
+
+      if (scanned >= 4) {
+        active_group = 0xFF;
+        return;
+      }
+
+      packet_idx = 0;
+      active_seq_base = snap_seq[group.tstamp_idx];
+      active_tstamp32 = snap_tstamp32[group.tstamp_idx];
     }
 
-    /* ── Find free USB buffer ─────────────────────────────────────── */
-    if (!(free_usb & (1u << u)))
-      u = !u;
-    if (!(free_usb & (1u << u)))
+    group = sniffer_get_group(active_group);
+
+    if (sniffer_acquire_usb_buffer(&u))
       return;
 
-    /* ── Build packet header — direct port of original ───────────── */
-    /* Original: ep_buf[u][0] = sample_seq[d >> 3] | (d & 7);        */
-    /*           ep_buf[u][1] = sample_tstamp[d >> 3];                */
-    /* HAL: ep_buf is uint8_t, so split 16-bit words into bytes       */
-    uint16_t seq_word = snap_seq[d >> 3] | (d & 7);
-    ep_buf[u][0] = (uint8_t)(seq_word & 0xFF);
-    ep_buf[u][1] = (uint8_t)(seq_word >> 8);
-    ep_buf[u][2] = (uint8_t)(snap_tstamp[d >> 3] & 0xFF);
-    ep_buf[u][3] = (uint8_t)(snap_tstamp[d >> 3] >> 8);
+    if (packet_idx < RX_EDGE_CHUNKS_PER_HALF)
+      sniffer_prepare_edge_packet(u, &group, active_seq_base, active_tstamp32,
+                                  packet_idx);
+    else
+      sniffer_prepare_analog_packet(u, active_tstamp32);
 
-    /* ── Payload — direct port of original ──────────────────────── */
-    /* Original: memcpy_to_usbram(..., samples[d >> 4] + off, ...)   */
-    /* HAL: regular memcpy into ep_buf, USB stack handles transfer    */
+    if (sniffer_submit_usb_buffer(u, &u))
+      return;
 
-    memcpy(&ep_buf[u][EP_PACKET_HEADER_SIZE], &samples[d >> 4][off],
-           EP_PAYLOAD_SIZE);
+    packet_idx++;
 
-    /* ── Send ───────────────────────────────────────────────────── */
-    atomic_clear_bit_u32(&free_usb, u);
+    if (packet_idx > RX_EDGE_CHUNKS_PER_HALF) {
+      atomic_clear_mask_u32(&filled_dma, group.mask);
 
-    if (USB_Miru_Send_Packet(u) == 0) {
-      /* Original uses atomic_clear — match it */
-      atomic_clear_bit_u32(&filled_dma, d);
-      u = !u;
-    } else {
-      free_usb |= (1u << u); /* restore and back off */
-      break;
+      active_group = 0xFF;
+      packet_idx = 0;
     }
   }
 }
@@ -358,7 +441,11 @@ void sniffer_init(void) {
   memset(samples, 0, sizeof(samples));
   memset(ep_buf, 0, sizeof(ep_buf));
   memset((void *)sample_tstamp, 0, sizeof(sample_tstamp));
+  memset((void *)sample_tstamp32, 0, sizeof(sample_tstamp32));
   memset((void *)sample_seq, 0, sizeof(sample_seq));
+  memset((void *)snap_seq, 0, sizeof(snap_seq));
+  memset((void *)snap_tstamp, 0, sizeof(snap_tstamp));
+  memset((void *)snap_tstamp32, 0, sizeof(snap_tstamp32));
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
